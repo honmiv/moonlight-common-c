@@ -366,6 +366,9 @@ SOCKET bindUdpSocket(int addressFamily, struct sockaddr_storage* localAddr, SOCK
 #ifdef __3DS__
     if (bufferSize == 0 || bufferSize > n3ds_max_buf_size)
         bufferSize = n3ds_max_buf_size;
+#elif defined(__SWITCH__)
+    if (bufferSize > (1 << 20))
+        bufferSize = (1 << 20);
 #endif
     if (bufferSize != 0) {
         // We start at the requested recv buffer value and step down until we find
@@ -381,6 +384,15 @@ SOCKET bindUdpSocket(int addressFamily, struct sockaddr_storage* localAddr, SOCK
                 Limelog("Set rcv buffer size failed: %d\n", LastSocketError());
                 break;
             }
+#if defined(__SWITCH__)
+            else {
+                // Halve on failure to avoid over 100 failed IPC setsockopt calls.
+                bufferSize /= 2;
+                if (bufferSize < RCV_BUFFER_SIZE_MIN) {
+                    bufferSize = RCV_BUFFER_SIZE_MIN;
+                }
+            }
+#else
             else if (bufferSize - RCV_BUFFER_SIZE_STEP <= RCV_BUFFER_SIZE_MIN) {
                 // Last shot - we're trying the minimum
                 bufferSize = RCV_BUFFER_SIZE_MIN;
@@ -389,6 +401,7 @@ SOCKET bindUdpSocket(int addressFamily, struct sockaddr_storage* localAddr, SOCK
                 // Lower the requested size by another step
                 bufferSize -= RCV_BUFFER_SIZE_STEP;
             }
+#endif
         }
 
 #if defined(LC_DEBUG)

@@ -82,21 +82,27 @@ static void applySwitchThreadHints(const char* name) {
     }
 
     int targetOrdinal = 0;
+    bool highPriority = false;
     if (strncmp(name, "VideoDec", 8) == 0) {
         targetOrdinal = allowedCoreCount - 1;
+        highPriority = true;
     }
     else if (strncmp(name, "VideoRecv", 9) == 0) {
         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
+        highPriority = true;
     }
     else if (strncmp(name, "AudioDec", 8) == 0) {
         targetOrdinal = allowedCoreCount >= 2 ? allowedCoreCount - 2 : allowedCoreCount - 1;
+        highPriority = true;
     }
     else if (strncmp(name, "AudioRecv", 9) == 0) {
         targetOrdinal = 0;
+        highPriority = true;
     }
     else if (strncmp(name, "ControlRecv", 11) == 0 ||
              strncmp(name, "InputSend", 9) == 0) {
         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
+        highPriority = true;
     }
     else if (strncmp(name, "VideoPing", 9) == 0 ||
              strncmp(name, "AudioPing", 9) == 0 ||
@@ -114,6 +120,11 @@ static void applySwitchThreadHints(const char* name) {
     s32 targetCore = selectAllowedCore(affinityMask, targetOrdinal);
     if (targetCore >= 0 && targetCore != preferredCore) {
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, targetCore, (u32)affinityMask);
+    }
+    if (highPriority) {
+        // Match the UI thread priority (0x20) so streaming/audio/input workers
+        // are not starved by UI frames or system button handling.
+        svcSetThreadPriority(CUR_THREAD_HANDLE, 0x20);
     }
 }
 #endif

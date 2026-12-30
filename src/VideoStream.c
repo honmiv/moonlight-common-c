@@ -20,6 +20,117 @@ static atomic_bool receivedDataFromPeer; // Read by stopVideoStream()
 static uint64_t firstDataTimeMs;
 static bool receivedFullFrame;
 
+typedef struct _VIDEO_PACKET_SLOT {
+    struct _VIDEO_PACKET_SLOT* next;
+    size_t capacity;
+} VIDEO_PACKET_SLOT;
+
+#define VIDEO_PACKET_SLOT_HEADER_SIZE ((sizeof(VIDEO_PACKET_SLOT) + 15u) & ~15u)
+#define MAX_POOLED_VIDEO_PACKETS 256u
+
+static PLT_MUTEX videoPacketPoolMutex;
+static VIDEO_PACKET_SLOT* videoPacketPoolHead = NULL;
+static size_t videoPacketPoolSlotSize = 0;
+static size_t videoPacketPoolCount = 0;
+static atomic_bool videoPacketPoolInitialized = false;
+
+void initializeVideoPacketPool(size_t slotSize) {
+    if (atomic_load_explicit(&videoPacketPoolInitialized, memory_order_acquire)) {
+        return;
+    }
+    if (PltCreateMutex(&videoPacketPoolMutex) != 0) {
+        return;
+    }
+    videoPacketPoolHead = NULL;
+    videoPacketPoolSlotSize = slotSize;
+    videoPacketPoolCount = 0;
+    atomic_store_explicit(&videoPacketPoolInitialized, true, memory_order_release);
+}
+
+void destroyVideoPacketPool(void) {
+    VIDEO_PACKET_SLOT* slot;
+
+    if (!atomic_load_explicit(&videoPacketPoolInitialized, memory_order_acquire)) {
+        return;
+    }
+    PltLockMutex(&videoPacketPoolMutex);
+    slot = videoPacketPoolHead;
+    videoPacketPoolHead = NULL;
+    videoPacketPoolCount = 0;
+    videoPacketPoolSlotSize = 0;
+    atomic_store_explicit(&videoPacketPoolInitialized, false, memory_order_release);
+    PltUnlockMutex(&videoPacketPoolMutex);
+
+    while (slot != NULL) {
+        VIDEO_PACKET_SLOT* next = slot->next;
+        free(slot);
+        slot = next;
+    }
+    PltDeleteMutex(&videoPacketPoolMutex);
+}
+
+void* allocVideoPacketBuffer(size_t size) {
+    VIDEO_PACKET_SLOT* slot = NULL;
+    size_t allocSize = size;
+    size_t poolSlotSize = 0;
+
+    if (size == 0) {
+        return NULL;
+    }
+
+    if (atomic_load_explicit(&videoPacketPoolInitialized, memory_order_acquire)) {
+        PltLockMutex(&videoPacketPoolMutex);
+        if (atomic_load_explicit(&videoPacketPoolInitialized, memory_order_relaxed) &&
+            size <= videoPacketPoolSlotSize) {
+            poolSlotSize = videoPacketPoolSlotSize;
+            allocSize = poolSlotSize;
+            if (videoPacketPoolHead != NULL) {
+                slot = videoPacketPoolHead;
+                videoPacketPoolHead = slot->next;
+                videoPacketPoolCount--;
+            }
+        }
+        PltUnlockMutex(&videoPacketPoolMutex);
+    }
+
+    if (slot == NULL) {
+        slot = (VIDEO_PACKET_SLOT*)malloc(VIDEO_PACKET_SLOT_HEADER_SIZE + allocSize);
+        if (slot == NULL) {
+            return NULL;
+        }
+        slot->next = NULL;
+        slot->capacity = poolSlotSize;
+    }
+
+    return (char*)slot + VIDEO_PACKET_SLOT_HEADER_SIZE;
+}
+
+void freeVideoPacketBuffer(void* ptr) {
+    VIDEO_PACKET_SLOT* slot;
+
+    if (ptr == NULL) {
+        return;
+    }
+
+    slot = (VIDEO_PACKET_SLOT*)((char*)ptr - VIDEO_PACKET_SLOT_HEADER_SIZE);
+    if (slot->capacity != 0 &&
+        atomic_load_explicit(&videoPacketPoolInitialized, memory_order_acquire)) {
+        PltLockMutex(&videoPacketPoolMutex);
+        if (atomic_load_explicit(&videoPacketPoolInitialized, memory_order_relaxed) &&
+            slot->capacity == videoPacketPoolSlotSize &&
+            videoPacketPoolCount < MAX_POOLED_VIDEO_PACKETS) {
+            slot->next = videoPacketPoolHead;
+            videoPacketPoolHead = slot;
+            videoPacketPoolCount++;
+            PltUnlockMutex(&videoPacketPoolMutex);
+            return;
+        }
+        PltUnlockMutex(&videoPacketPoolMutex);
+    }
+
+    free(slot);
+}
+
 // We can't request an IDR frame until the depacketizer knows
 // that a packet was lost. This timeout bounds the time that
 // the RTP queue will wait for missing/reordered packets.
@@ -36,6 +147,7 @@ static bool receivedFullFrame;
 
 // Initialize the video stream
 void initializeVideoStream(void) {
+    initializeVideoPacketPool((size_t)(StreamConfig.packetSize + MAX_RTP_HEADER_SIZE + sizeof(RTPV_QUEUE_ENTRY)));
     initializeVideoDepacketizer(StreamConfig.packetSize);
     RtpvInitializeQueue(&rtpQueue);
     decryptionCtx = PltCreateCryptoContext(0);
@@ -49,6 +161,7 @@ void destroyVideoStream(void) {
     PltDestroyCryptoContext(decryptionCtx);
     destroyVideoDepacketizer();
     RtpvCleanupQueue(&rtpQueue);
+    destroyVideoPacketPool();
 }
 
 // UDP Ping proc
@@ -126,7 +239,7 @@ static void VideoReceiveThreadProc(void* context) {
         PRTP_PACKET packet;
 
         if (buffer == NULL) {
-            buffer = (char*)malloc(bufferSize);
+            buffer = (char*)allocVideoPacketBuffer(bufferSize);
             if (buffer == NULL) {
                 Limelog("Video Receive: malloc() failed\n");
                 ListenerCallbacks.connectionTerminated(-1);
@@ -238,7 +351,7 @@ static void VideoReceiveThreadProc(void* context) {
     }
 
     if (buffer != NULL) {
-        free(buffer);
+        freeVideoPacketBuffer(buffer);
     }
 
     if (encryptedBuffer != NULL) {

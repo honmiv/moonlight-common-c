@@ -135,6 +135,11 @@ void stopVideoDepacketizer(void);
 void requestDecoderRefresh(void);
 void notifyFrameLost(unsigned int frameNumber, bool speculative);
 
+void initializeVideoPacketPool(size_t slotSize);
+void destroyVideoPacketPool(void);
+void* allocVideoPacketBuffer(size_t size);
+void freeVideoPacketBuffer(void* ptr);
+
 void initializeVideoStream(void);
 void destroyVideoStream(void);
 void notifyKeyFrameReceived(void);
